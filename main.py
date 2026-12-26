@@ -2,8 +2,9 @@ from fastapi import FastAPI, HTTPException, UploadFile, File, Depends, WebSocket
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ValidationError, field_validator
 from typing import Optional, List
+import math
 import json
 from pathlib import Path
 from datetime import datetime, timezone
@@ -41,10 +42,17 @@ class Item(BaseModel):
             raise ValueError("Name must not be empty")
         return v.strip()
 
+    @field_validator("price", "quantity", mode="before")
+    @classmethod
+    def reject_boolean_numbers(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("Expected a number")
+        return value
+
     @field_validator("price")
     @classmethod
     def price_must_be_non_negative(cls, v):
-        if v < 0:
+        if not math.isfinite(v) or v < 0:
             raise ValueError("Price must be non-negative")
         return v
 
@@ -87,12 +95,8 @@ class BulkUpdateRequest(BaseModel):
                 raise ValueError(f"Field '{key}' must be a number, not a boolean")
             if not isinstance(value, expected):
                 raise ValueError(f"Field '{key}' has invalid type: expected {expected}, got {type(value).__name__}")
-        if "price" in v and v["price"] < 0:
-            raise ValueError("Price must be non-negative")
-        if "quantity" in v and v["quantity"] < 0:
-            raise ValueError("Quantity must be non-negative")
-        if "name" in v and not v["name"].strip():
-            raise ValueError("Name must not be empty")
+        # Apply the same field constraints to partial updates as complete items.
+        Item.model_validate({"name": "placeholder", "price": 0, **v})
         return v
 
 items_db = []
@@ -519,52 +523,20 @@ async def import_items(file: UploadFile = File(...), user: str = Depends(verify_
     if not isinstance(data, list):
         raise HTTPException(status_code=400, detail="Expected a JSON array of items")
     
-    # Validate each item has required fields
+    # Validate the entire upload before replacing inventory or assigning live IDs.
     validated_items = []
-    for idx, item in enumerate(data):
-        if not isinstance(item, dict):
-            raise HTTPException(status_code=400, detail=f"Item at index {idx} is not a valid object")
-        if "name" not in item or "price" not in item:
-            raise HTTPException(status_code=400, detail=f"Item at index {idx} missing required fields (name, price)")
-        if not str(item["name"]).strip():
-            raise HTTPException(status_code=400, detail=f"Item at index {idx} has empty name")
+    for idx, raw in enumerate(data):
         try:
-            price = float(item["price"])
-        except (ValueError, TypeError):
-            raise HTTPException(status_code=400, detail=f"Item at index {idx} has invalid price")
-        if isinstance(item["price"], bool):
-            raise HTTPException(status_code=400, detail=f"Item at index {idx} has invalid price (boolean not allowed)")
-        if price < 0:
-            raise HTTPException(status_code=400, detail=f"Item at index {idx} has negative price")
-        try:
-            quantity = int(item.get("quantity", 0))
-        except (ValueError, TypeError):
-            raise HTTPException(status_code=400, detail=f"Item at index {idx} has invalid quantity")
-        if isinstance(item.get("quantity", 0), bool):
-            raise HTTPException(status_code=400, detail=f"Item at index {idx} has invalid quantity (boolean not allowed)")
-        if quantity < 0:
-            raise HTTPException(status_code=400, detail=f"Item at index {idx} has negative quantity")
-        raw_tags = item.get("tags", [])
-        if not isinstance(raw_tags, list):
-            raise HTTPException(status_code=400, detail=f"Item at index {idx} has invalid tags (must be an array)")
-        if any(not isinstance(t, str) for t in raw_tags):
-            raise HTTPException(status_code=400, detail=f"Item at index {idx} has invalid tags (each tag must be a string)")
-        tags = list(raw_tags)
-        validated_items.append({
-            "id": item.get("id", idx + 1),
-            "name": str(item["name"]).strip(),
-            "price": price,
-            "description": item.get("description"),
-            "category": item.get("category", "General"),
-            "in_stock": bool(item.get("in_stock", True)),
-            "quantity": quantity,
-            "tags": tags
-        })
-    
-    # Reassign sequential IDs to avoid conflicts
-    for idx, item in enumerate(validated_items):
-        item["id"] = idx + 1
-    
+            item = Item.model_validate(raw)
+        except ValidationError as exc:
+            error = exc.errors()[0]
+            field = ".".join(map(str, error["loc"])) or "item"
+            raise HTTPException(
+                status_code=400,
+                detail=f"Item at index {idx} has invalid {field} ({error['msg']})",
+            ) from exc
+        validated_items.append({"id": idx + 1, **item.model_dump()})
+
     with db_lock:
         items_db = validated_items
         next_id = len(items_db) + 1

@@ -345,3 +345,35 @@ def test_low_stock(client_pair):
     client.post("/api/items", json={"name": "High", "price": 1.0, "quantity": 50}, headers=h)
     low = client.get("/api/low-stock").json()
     assert [i["name"] for i in low] == ["Low"]
+
+
+@pytest.mark.parametrize("invalid", [
+    {"name": None}, {"price": "NaN"}, {"quantity": 1.5}, {"quantity": True},
+    {"category": []}, {"description": {}}, {"in_stock": "unknown"},
+])
+def test_invalid_import_preserves_inventory(client_pair, invalid):
+    main, client, db_file = client_pair
+    headers = auth_headers(client)
+    original = {"name": "Original", "price": 2}
+    assert _upload(client, headers, [original]).status_code == 200
+    before = db_file.read_bytes()
+    response = _upload(client, headers, [original, {**original, **invalid}])
+    assert response.status_code == 400
+    assert "index 1" in response.json()["detail"]
+    assert db_file.read_bytes() == before
+    assert main.next_id == 2
+    assert len(main.items_db) == 1
+
+
+def test_import_parses_false_stock_flag(client_pair):
+    _, client, _ = client_pair
+    item = {"name": "Sold out", "price": "2", "in_stock": "false"}
+    assert _upload(client, auth_headers(client), [item]).status_code == 200
+    assert client.get("/api/items/1").json()["in_stock"] is False
+
+
+def test_bulk_rejects_non_string_tags(client_pair):
+    _, client, _ = client_pair
+    response = client.post("/api/bulk-update", headers=auth_headers(client),
+                           json={"item_ids": [1], "updates": {"tags": [42]}})
+    assert response.status_code == 422
